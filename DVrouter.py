@@ -1,7 +1,7 @@
 ####################################################
 # DVrouter.py
-# Name:
-# HUID:
+# Name: tin-dat
+# HUID: 24022775
 #####################################################
 
 import json
@@ -10,130 +10,109 @@ from packet import Packet
 
 
 class DVrouter(Router):
-    """Distance vector routing protocol implementation.
 
-    Add your own class fields and initialization code (e.g. to create forwarding table
-    data structures). See the `Router` base class for docstrings of the methods to
-    override.
-    """
-
-    INFINITY = 16
+    MAX_METRIC = 16
 
     def __init__(self, addr, heartbeat_time):
-        Router.__init__(self, addr)  # Initialize base class - DO NOT REMOVE
+        Router.__init__(self, addr)
         self.heartbeat_time = heartbeat_time
         self.last_time = 0
-        # port -> (endpoint_addr, link_cost)
-        self.port_to_neighbor = {}
-        # port -> {dest_addr: cost} received from the neighbor on that port
-        self.neighbor_dvs = {}
-        # dest_addr -> cost (this router's distance vector)
-        self.dv = {self.addr: 0}
-        # dest_addr -> out_port (forwarding table)
-        self.forwarding_table = {}
+        self._ifaces = {}
+        self._rib = {self.addr: (0, None)}
 
-    def _recompute_dv(self):
-        """Recompute this router's distance vector and forwarding table using Bellman-Ford.
+    def _evaluate_target(self, target):
+        if target == self.addr:
+            return (0, None)
 
-        Returns True if the distance vector or forwarding table changed, False otherwise.
-        """
-        all_dests = {self.addr}
-        for endpoint, _ in self.port_to_neighbor.values():
-            all_dests.add(endpoint)
-        for ndv in self.neighbor_dvs.values():
-            all_dests.update(ndv.keys())
+        chosen_metric = self.MAX_METRIC
+        chosen_port = None
 
-        new_dv = {self.addr: 0}
-        new_ft = {}
+        for port in sorted(self._ifaces.keys()):
+            peer_addr, link_weight, peer_vec = self._ifaces[port]
 
-        sorted_ports = sorted(self.port_to_neighbor.keys())
+            if peer_addr == target and link_weight < chosen_metric:
+                chosen_metric = link_weight
+                chosen_port = port
 
-        for dest in all_dests:
-            if dest == self.addr:
+            for adv_target, adv_metric in peer_vec:
+                if adv_target == target:
+                    total = link_weight + adv_metric
+                    if total < chosen_metric:
+                        chosen_metric = total
+                        chosen_port = port
+                    break
+
+        return (chosen_metric, chosen_port)
+
+    def _converge_rib(self):
+        known_targets = {self.addr}
+        for peer_addr, _, peer_vec in self._ifaces.values():
+            known_targets.add(peer_addr)
+            for adv_target, _ in peer_vec:
+                known_targets.add(adv_target)
+
+        updated_rib = {self.addr: (0, None)}
+        for target in known_targets:
+            if target == self.addr:
                 continue
+            metric, port = self._evaluate_target(target)
+            if metric < self.MAX_METRIC and port is not None:
+                updated_rib[target] = (metric, port)
 
-            best_cost = self.INFINITY
-            best_port = None
+        has_changed = updated_rib != self._rib
+        self._rib = updated_rib
+        return has_changed
 
-            for port in sorted_ports:
-                endpoint, link_cost = self.port_to_neighbor[port]
+    def _build_payload_for_port(self, egress_port):
+        vector_entries = []
+        for target, (metric, route_port) in self._rib.items():
+            if target != self.addr and route_port == egress_port:
+                exported_metric = self.MAX_METRIC
+            else:
+                exported_metric = metric
+            vector_entries.append([target, exported_metric])
+        return json.dumps(vector_entries)
 
-                # Direct link to destination
-                if endpoint == dest and link_cost < best_cost:
-                    best_cost = link_cost
-                    best_port = port
-
-                # Path through neighbor's advertised distance vector
-                ndv = self.neighbor_dvs.get(port)
-                if ndv and dest in ndv:
-                    cand_cost = link_cost + ndv[dest]
-                    if cand_cost < best_cost:
-                        best_cost = cand_cost
-                        best_port = port
-
-            if best_cost < self.INFINITY and best_port is not None:
-                new_dv[dest] = best_cost
-                new_ft[dest] = best_port
-
-        changed = (new_dv != self.dv) or (new_ft != self.forwarding_table)
-        self.dv = new_dv
-        self.forwarding_table = new_ft
-        return changed
-
-    def _broadcast_dv(self):
-        """Send this router's distance vector (with Poison Reverse) to all neighbors."""
-        for port, (neighbor_addr, _) in self.port_to_neighbor.items():
-            dv_to_send = {}
-            for dest, cost in self.dv.items():
-                if dest != self.addr and self.forwarding_table.get(dest) == port:
-                    dv_to_send[dest] = self.INFINITY
-                else:
-                    dv_to_send[dest] = cost
-            pkt = Packet(
-                Packet.ROUTING,
-                self.addr,
-                neighbor_addr,
-                content=json.dumps(dv_to_send),
-            )
-            self.send(port, pkt)
+    def _announce_vectors(self):
+        for port, (peer_addr, _, _) in self._ifaces.items():
+            payload = self._build_payload_for_port(port)
+            ctrl_pkt = Packet(Packet.ROUTING, self.addr, peer_addr, content=payload)
+            self.send(port, ctrl_pkt)
 
     def handle_packet(self, port, packet):
-        """Process incoming packet."""
         if packet.is_traceroute:
-            out_port = self.forwarding_table.get(packet.dst_addr)
-            if out_port is not None:
-                self.send(out_port, packet)
-        else:
-            if port not in self.port_to_neighbor or not packet.content:
-                return
-            received_dv = json.loads(packet.content)
-            if self.neighbor_dvs.get(port) != received_dv:
-                self.neighbor_dvs[port] = received_dv
-                if self._recompute_dv():
-                    self._broadcast_dv()
+            route_info = self._rib.get(packet.dst_addr)
+            if route_info is not None and route_info[1] is not None:
+                self.send(route_info[1], packet)
+            return
+
+        if port not in self._ifaces or not packet.content:
+            return
+
+        incoming_pairs = json.loads(packet.content)
+        current_iface = self._ifaces[port]
+        if current_iface[2] != incoming_pairs:
+            current_iface[2] = incoming_pairs
+            if self._converge_rib():
+                self._announce_vectors()
 
     def handle_new_link(self, port, endpoint, cost):
-        """Handle new link."""
-        self.port_to_neighbor[port] = (endpoint, cost)
-        self.neighbor_dvs[port] = {endpoint: 0}
-        self._recompute_dv()
-        self._broadcast_dv()
+        self._ifaces[port] = [endpoint, cost, [[endpoint, 0]]]
+        self._converge_rib()
+        self._announce_vectors()
 
     def handle_remove_link(self, port):
-        """Handle removed link."""
-        if port in self.port_to_neighbor:
-            del self.port_to_neighbor[port]
-        if port in self.neighbor_dvs:
-            del self.neighbor_dvs[port]
-        self._recompute_dv()
-        self._broadcast_dv()
+        self._ifaces.pop(port, None)
+        self._converge_rib()
+        self._announce_vectors()
 
     def handle_time(self, time_ms):
-        """Handle current time."""
         if time_ms - self.last_time >= self.heartbeat_time:
             self.last_time = time_ms
-            self._broadcast_dv()
+            self._announce_vectors()
 
     def __repr__(self):
-        """Representation for debugging in the network visualizer."""
-        return f"DVrouter(addr={self.addr}, dv={self.dv}, ft={self.forwarding_table})"
+        lines = [f"DVrouter(node={self.addr})"]
+        for dst, (cost, out_p) in sorted(self._rib.items()):
+            lines.append(f"  {dst}: cost={cost} via port={out_p}")
+        return "\n".join(lines)
